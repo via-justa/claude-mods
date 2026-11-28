@@ -16,7 +16,42 @@ const LIMIT_LABELS: Record<string, string> = {
   spend_limit: 'Spend',
 }
 
+const SHORT_LIMIT_LABELS: Record<string, string> = {
+  five_hour: '5h',
+  seven_day: 'Wk',
+  spend_limit: '$',
+}
+
 const LIMIT_ORDER = ['five_hour', 'seven_day', 'spend_limit']
+
+// The layouts the band tries, widest first: the first one that fits the
+// band's columns is drawn, so the band stays one line. Bar widths are CSS
+// pixels on the apps, and that width over CELL_PX cells in the terminal.
+type Level = {
+  isShort: boolean
+  contextBar: number
+  limitBar: number
+  hasTokens: boolean
+  hasReset: boolean
+  gap: number
+}
+
+const LEVELS: Level[] = [
+  { isShort: false, contextBar: 160, limitBar: 110, hasTokens: true, hasReset: true, gap: 3 },
+  { isShort: false, contextBar: 120, limitBar: 80, hasTokens: true, hasReset: true, gap: 2 },
+  { isShort: false, contextBar: 96, limitBar: 64, hasTokens: false, hasReset: true, gap: 2 },
+  { isShort: false, contextBar: 72, limitBar: 48, hasTokens: false, hasReset: false, gap: 2 },
+  { isShort: true, contextBar: 48, limitBar: 32, hasTokens: false, hasReset: false, gap: 2 },
+  { isShort: true, contextBar: 0, limitBar: 0, hasTokens: false, hasReset: false, gap: 2 },
+  { isShort: true, contextBar: 0, limitBar: 0, hasTokens: false, hasReset: false, gap: 1 },
+]
+
+// The px of one cell of the apps' code font, which `bodyColumns` counts in.
+const CELL_PX = 8
+
+const barCells = (px: number): number => Math.round(px / CELL_PX)
+
+const cellWidth = (text: string): number => [...text].length
 
 const formatTokens = (n: number): string => {
   if (n >= 1_000_000) {
@@ -92,6 +127,44 @@ const barSvg = (width: number, parts: Part[]): string => {
     `<g clip-path="url(#r)"><rect width="${width}" height="${BAR_HEIGHT}" fill="${TRACK_COLOR}"/>${rects.join('')}</g>` +
     `</svg>`
   )
+}
+
+// One meter of the band, before a level picks what of it to draw.
+type Meter = {
+  key: string
+  isContext: boolean
+  label: string
+  shortLabel: string
+  alt: string
+  parts: Part[]
+  percent: string
+  /** The token count for the context, the time to reset for a limit. */
+  detail: string
+}
+
+const shownDetail = (meter: Meter, level: Level): string =>
+  (meter.isContext ? level.hasTokens : level.hasReset) ? meter.detail : ''
+
+// The cells a meter takes at a level: its texts and bar, one cell apart.
+const meterCells = (meter: Meter, level: Level): number => {
+  const barWidth = meter.isContext ? level.contextBar : level.limitBar
+  const detail = shownDetail(meter, level)
+  const widths = [
+    cellWidth(level.isShort ? meter.shortLabel : meter.label),
+    barWidth > 0 ? barCells(barWidth) : 0,
+    cellWidth(meter.percent),
+    cellWidth(detail),
+  ].filter(width => width > 0)
+  return widths.reduce((sum, width) => sum + width, 0) + widths.length - 1
+}
+
+// The widest level whose meters fit in `columns` on one line; the narrowest
+// when none does.
+const fitLevel = (meters: Meter[], columns: number): Level => {
+  const fits = (level: Level): boolean =>
+    meters.reduce((sum, meter) => sum + meterCells(meter, level), 0) +
+      level.gap * Math.max(0, meters.length - 1) <= columns
+  return LEVELS.find(fits) ?? LEVELS[LEVELS.length - 1]
 }
 
 const toLimits = (rateLimits: SessionRateLimit[]): Limit[] =>
@@ -178,58 +251,65 @@ export const register: Register = on => {
     const now = await $.clock.now()
     const { context, limits } = current
 
+    const meters: Meter[] = []
+    if (context.percent !== undefined) {
+      meters.push({
+        key: 'context',
+        isContext: true,
+        label: 'Context',
+        shortLabel: 'Ctx',
+        alt: `Context window ${formatPercent(context.percent)} used`,
+        parts: context.segments.length > 0
+          ? context.segments.map((s, i) => ({ key: `c${i}`, color: categoryColor(s.name), percent: s.percent }))
+          : [{ key: 'c0', color: LIMIT_COLORS.normal, percent: context.percent }],
+        percent: formatPercent(context.percent),
+        detail: `${formatTokens(context.tokens ?? 0)}/${formatTokens(context.window)}`,
+      })
+    }
+    for (const limit of limits) {
+      const label = LIMIT_LABELS[limit.kind] ?? limit.kind
+      const resetIn = formatResetIn(limit.resetsAt, now)
+      meters.push({
+        key: limit.kind,
+        isContext: false,
+        label,
+        shortLabel: SHORT_LIMIT_LABELS[limit.kind] ?? label,
+        alt: `${label} limit ${formatPercent(limit.percentUsed)} used`,
+        parts: [{ key: 'used', color: limitColor(limit.percentUsed), percent: limit.percentUsed }],
+        percent: formatPercent(limit.percentUsed),
+        detail: resetIn ? `↻ ${resetIn}` : '',
+      })
+    }
+
+    const level = fitLevel(meters, e.props.bodyColumns)
+
     // The desktop and mobile apps draw a thin SVG bar; the terminal, a row of
-    // coloured cells.
+    // coloured cells that grows into the room the row has left.
     const bar = (key: string, width: number, alt: string, parts: Part[]) =>
       Svg ? (
         <Svg key={key} source={barSvg(width, parts)} alt={alt} width={width} height={BAR_HEIGHT} />
       ) : (
-        <Box key={key} flexDirection="row" flexGrow={1} minWidth={6} height={1} backgroundColor="subtle">
+        <Box key={key} flexDirection="row" flexGrow={1} minWidth={barCells(width)} height={1} backgroundColor="subtle">
           {parts.map(part => (
             <Box key={part.key} width={`${Math.round(Math.min(100, part.percent))}%`} height={1} backgroundColor={part.color} />
           ))}
         </Box>
       )
 
-    const contextMeter = context.percent === undefined ? null : (
-      <Box key="context" flexDirection="row" alignItems="center" gap={1} flexGrow={4}>
-        <Text size="caption" dimColor>Context</Text>
-        {bar(
-          'context-bar',
-          160,
-          `Context window ${formatPercent(context.percent)} used`,
-          context.segments.length > 0
-            ? context.segments.map((s, i) => ({ key: `c${i}`, color: categoryColor(s.name), percent: s.percent }))
-            : [{ key: 'c0', color: LIMIT_COLORS.normal, percent: context.percent }],
-        )}
-        <Text size="caption">{formatPercent(context.percent)}</Text>
-        <Text size="caption" dimColor>
-          {formatTokens(context.tokens ?? 0)}/{formatTokens(context.window)}
-        </Text>
-      </Box>
-    )
-
-    const limitMeters = limits.map(limit => {
-      const resetIn = formatResetIn(limit.resetsAt, now)
-      return (
-        <Box key={limit.kind} flexDirection="row" alignItems="center" gap={1} flexGrow={3}>
-          <Text size="caption" dimColor>{LIMIT_LABELS[limit.kind] ?? limit.kind}</Text>
-          {bar(
-            `${limit.kind}-bar`,
-            110,
-            `${LIMIT_LABELS[limit.kind] ?? limit.kind} limit ${formatPercent(limit.percentUsed)} used`,
-            [{ key: 'used', color: limitColor(limit.percentUsed), percent: limit.percentUsed }],
-          )}
-          <Text size="caption">{formatPercent(limit.percentUsed)}</Text>
-          {resetIn ? <Text size="caption" dimColor>↻ {resetIn}</Text> : null}
-        </Box>
-      )
-    })
-
     return (
-      <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={3}>
-        {contextMeter}
-        {limitMeters}
+      <Box flexDirection="row" flexWrap="nowrap" alignItems="center" columnGap={level.gap} overflow="hidden">
+        {meters.map(meter => {
+          const barWidth = meter.isContext ? level.contextBar : level.limitBar
+          const detail = shownDetail(meter, level)
+          return (
+            <Box key={meter.key} flexDirection="row" alignItems="center" gap={1} flexGrow={meter.isContext ? 4 : 3} flexShrink={0}>
+              <Text size="caption" dimColor>{level.isShort ? meter.shortLabel : meter.label}</Text>
+              {barWidth > 0 ? bar(`${meter.key}-bar`, barWidth, meter.alt, meter.parts) : null}
+              <Text size="caption">{meter.percent}</Text>
+              {detail ? <Text size="caption" dimColor>{detail}</Text> : null}
+            </Box>
+          )
+        })}
       </Box>
     )
   })
